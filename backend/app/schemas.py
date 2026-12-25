@@ -38,6 +38,13 @@ class ScenarioCreate(BaseModel):
     rainfall_adjustment: float = Field(ge=-50, le=200, description="Percent adjustment applied to illustrative baseline rainfall")
 
 
+class AnalyticalScenarioCreate(ScenarioCreate):
+    rainfall_weight: float = Field(default=0.45, ge=0, le=1)
+    moderate_threshold: int = Field(default=40, ge=1, le=99)
+    high_threshold: int = Field(default=65, ge=2, le=100)
+    grid_meters: int | None = Field(default=None, ge=1000, le=20000)
+
+
 class StudyAreaConfigure(BaseModel):
     name: str = Field(min_length=3, max_length=160)
     description: str = Field(min_length=5, max_length=1000)

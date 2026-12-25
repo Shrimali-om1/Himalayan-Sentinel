@@ -7,12 +7,12 @@ import { API_BASE } from "@/lib/api";
 import { loadMapLibre } from "@/lib/maplibre";
 
 
-type Props = { hazards: HazardCell[]; assets: PointFeature[]; boundary?: { type: string; coordinates: unknown }; terrain?: TerrainLayers | null; onSelect?: (item: { title: string; detail: string }) => void };
+type Props = { hazards: HazardCell[]; assets: PointFeature[]; boundary?: { type: string; coordinates: unknown }; terrain?: TerrainLayers | null; onSelect?: (item: { id?: string; title: string; detail: string }) => void };
 
 const boundaryData = (boundary: Props["boundary"]): GeoJSON.GeoJSON => boundary
   ? { type: "Feature", properties: { title: "Study-area boundary" }, geometry: boundary as GeoJSON.Geometry }
   : { type: "FeatureCollection", features: [] };
-const hazardData = (hazards: HazardCell[]): GeoJSON.FeatureCollection => ({ type: "FeatureCollection", features: hazards.filter(h => h.screening_score != null).map(h => ({ type: "Feature", properties: { title: h.name, score: h.screening_score, kind: h.classification }, geometry: h.geometry as unknown as GeoJSON.Geometry })) });
+const hazardData = (hazards: HazardCell[]): GeoJSON.FeatureCollection => ({ type: "FeatureCollection", features: hazards.map(h => ({ type: "Feature", properties: { id: h.id, title: h.name, score: h.screening_score ?? -1, kind: h.classification }, geometry: h.geometry as unknown as GeoJSON.Geometry })) });
 const assetData = (assets: PointFeature[]): GeoJSON.FeatureCollection => ({ type: "FeatureCollection", features: assets.map(a => ({ type: "Feature", properties: { title: a.name, kind: a.category ?? "Asset", classification: a.classification ?? "illustrative" }, geometry: a.geometry as unknown as GeoJSON.Geometry })) });
 type Corners = [[number, number], [number, number], [number, number], [number, number]];
 const terrainKey = (terrain: Props["terrain"]) => JSON.stringify([terrain?.status, terrain?.preview_corners, terrain?.previews?.elevation, terrain?.previews?.slope]);
@@ -112,7 +112,8 @@ export function SentinelMap({ hazards, assets, boundary, terrain, onSelect }: Pr
           }
           installedTerrain.current = terrainKey(terrain);
           instance.addSource("hazards", { type: "geojson", data: hazardData(hazards) });
-          instance.addLayer({ id: "hazards-layer", type: "circle", source: "hazards", paint: { "circle-radius": 10, "circle-color": ["interpolate", ["linear"], ["get", "score"], 0, "#8dd7ad", 55, "#f4c66b", 100, "#e98a7c"], "circle-stroke-width": 2, "circle-stroke-color": ["case", ["==", ["get", "kind"], "illustrative"], "#c8a3e5", "#f5f5ea"] } });
+          instance.addLayer({ id: "hazards-layer", type: "circle", source: "hazards", filter: ["==", ["geometry-type"], "Point"], paint: { "circle-radius": 10, "circle-color": ["interpolate", ["linear"], ["get", "score"], 0, "#8dd7ad", 55, "#f4c66b", 100, "#e98a7c"], "circle-stroke-width": 2, "circle-stroke-color": ["case", ["==", ["get", "kind"], "illustrative"], "#c8a3e5", "#f5f5ea"] } });
+          instance.addLayer({ id: "hazards-fill", type: "fill", source: "hazards", filter: ["==", ["geometry-type"], "Polygon"], paint: { "fill-color": ["interpolate", ["linear"], ["get", "score"], -1, "#88939b", 0, "#8dd7ad", 55, "#f4c66b", 100, "#e98a7c"], "fill-opacity": 0.35, "fill-outline-color": "#f5f5ea" } });
           instance.addSource("assets", { type: "geojson", data: assetData(assets) });
           instance.addLayer({ id: "assets-points", type: "circle", source: "assets", filter: ["==", ["geometry-type"], "Point"], paint: { "circle-radius": 5, "circle-color": "#75b8ff", "circle-stroke-width": 1.5, "circle-stroke-color": "#071512" } });
           instance.addLayer({ id: "assets-lines", type: "line", source: "assets", filter: ["==", ["geometry-type"], "LineString"], paint: { "line-color": "#75b8ff", "line-width": 2.5, "line-opacity": 0.9 } });
@@ -129,9 +130,11 @@ export function SentinelMap({ hazards, assets, boundary, terrain, onSelect }: Pr
             instance.addLayer({ id: `${group}-line`, type: "line", source: "assets", filter: [...base, ["==", ["geometry-type"], "LineString"]], layout: { visibility }, paint: { "line-color": classifiedColor, "line-width": 2.5, "line-opacity": 0.9 } });
             instance.addLayer({ id: `${group}-area`, type: "fill", source: "assets", filter: [...base, ["==", ["geometry-type"], "Polygon"]], layout: { visibility }, paint: { "fill-color": classifiedColor, "fill-opacity": 0.25 } });
           }
-          const selectHazard = (event: MapLayerMouseEvent) => { const f = event.features?.[0]; if (f) selectRef.current?.({ title: String(f.properties?.title), detail: `${f.properties?.kind}: experimental score ${f.properties?.score}/100.` }); };
+          const selectHazard = (event: MapLayerMouseEvent) => { const f = event.features?.[0]; if (f) selectRef.current?.({ id: String(f.properties?.id), title: String(f.properties?.title), detail: `${f.properties?.kind}: experimental score ${f.properties?.score}/100.` }); };
           instance.on("click", "hazards-layer", selectHazard);
           removeListeners.push(() => instance.off("click", "hazards-layer", selectHazard));
+          instance.on("click", "hazards-fill", selectHazard);
+          removeListeners.push(() => instance.off("click", "hazards-fill", selectHazard));
           const selectAsset = (event: MapLayerMouseEvent) => { const f = event.features?.[0]; if (f) selectRef.current?.({ title: String(f.properties?.title), detail: `${f.properties?.kind} feature · ${f.properties?.classification}. OSM coverage may be incomplete.` }); };
           for (const group of ["roads", "bridges", "rivers", "services", "buildings"]) for (const type of ["point", "line", "area"]) {
             const id = `${group}-${type}`;
@@ -167,7 +170,7 @@ export function SentinelMap({ hazards, assets, boundary, terrain, onSelect }: Pr
   function toggle(type: string) {
     const next = !layers[type];
     const updated = { ...layers, [type]: next }; setLayers(updated); layerState.current = updated;
-    const ids = type === "hazards" ? ["hazards-layer"] : type === "boundary" ? ["study-area-fill", "study-area-line"] : ["elevation", "slope"].includes(type) ? [`terrain-${type}`] : ["point", "line", "area"].map(t => `${type}-${t}`);
+    const ids = type === "hazards" ? ["hazards-layer", "hazards-fill"] : type === "boundary" ? ["study-area-fill", "study-area-line"] : ["elevation", "slope"].includes(type) ? [`terrain-${type}`] : ["point", "line", "area"].map(t => `${type}-${t}`);
     for (const id of ids) if (map.current?.getLayer(id)) map.current.setLayoutProperty(id, "visibility", next ? "visible" : "none");
   }
   const controls = [["boundary", "Boundary"], ["hazards", "Hazard screening"], ["roads", "Roads"], ["bridges", "Bridges"], ["rivers", "Rivers"], ["services", "Essential services"], ["buildings", "Buildings"]];

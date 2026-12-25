@@ -10,8 +10,8 @@ from shapely.geometry import shape
 
 from .config import settings
 from .demo_data import DEMO_NOTICE, hazard_cells, weather_summary
-from .schemas import IncidentCreate, ScenarioCreate, StudyAreaConfigure
-from .services import calculate_scenario, chain_data, current_osm, current_terrain, exposure_summary, get_open_meteo_weather, screening_cells
+from .schemas import AnalyticalScenarioCreate, IncidentCreate, ScenarioCreate, StudyAreaConfigure
+from .services import analytical_screening, calculate_scenario, chain_data, current_osm, current_real_osm, current_terrain, exposure_summary, get_open_meteo_weather, screening_cells
 from .storage import store
 
 
@@ -127,6 +127,106 @@ async def hazard_cells_endpoint() -> dict:
     return {"data": await screening_cells(store)}
 
 
+@app.get("/api/analysis/screening")
+async def analysis_screening(grid_meters: int | None = Query(None, ge=1000, le=20000),
+                             rainfall_weight: float = Query(0.45, ge=0, le=1),
+                             moderate_threshold: int = Query(40, ge=1, le=99),
+                             high_threshold: int = Query(65, ge=2, le=100),
+                             rainfall_scale_mm: float = Query(150, gt=0),
+                             slope_scale_degrees: float = Query(60, gt=0, le=90)):
+    try:
+        method = {"rainfall_weight": rainfall_weight, "terrain_weight": 1 - rainfall_weight,
+                  "moderate_threshold": moderate_threshold, "high_threshold": high_threshold,
+                  "rainfall_scale_mm": rainfall_scale_mm, "slope_scale_degrees": slope_scale_degrees}
+        return {"data": await analytical_screening(store, method=method, grid_meters=grid_meters)}
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@app.get("/api/analysis/overview")
+async def analysis_overview():
+    screening = await analytical_screening(store)
+    distribution = {level: sum(c["screening_classification"] == level for c in screening["cells"])
+                    for level in ("low", "moderate", "high", "unavailable")}
+    high = [c["geometry"] for c in screening["cells"] if c["screening_classification"] == "high"]
+    exposure = None
+    if current_real_osm(store) and hasattr(store, "analytical_exposure") and any(c["screening_score"] is not None for c in screening["cells"]):
+        exposure = store.analytical_exposure(high, 0, limit=1)["total"] if high else 0
+    return {"data": {"distribution": distribution, "status": screening["status"],
+                     "weather": screening.get("weather"), "terrain": screening.get("terrain"),
+                     "high_cell_intersecting_features": exposure,
+                     "notice": "Unique OSM features intersecting high heuristic screening cells; no damage is inferred."}}
+
+
+@app.get("/api/analysis/exposure")
+async def analysis_exposure(cell_ids: str, buffer_meters: int = Query(2000, ge=0, le=10000),
+                            category: str | None = None, offset: int = Query(0, ge=0),
+                            limit: int = Query(50, ge=1, le=200),
+                            grid_meters: int | None = Query(None, ge=1000, le=20000)):
+    if not current_real_osm(store):
+        raise HTTPException(409, "A current boundary-matched OSM snapshot is required.")
+    try:
+        cells = (await analytical_screening(store, grid_meters=grid_meters))["cells"]
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    ids = set(cell_ids.split(","))
+    selected = [c for c in cells if c["id"] in ids]
+    if not ids or len(selected) != len(ids):
+        raise HTTPException(404, "Unknown screening cell")
+    if not hasattr(store, "analytical_exposure"):
+        raise HTTPException(409, "PostGIS is required for analytical exposure.")
+    result = store.analytical_exposure([c["geometry"] for c in selected], buffer_meters, category, offset, limit)
+    return {"data": {**result, "buffer_meters": buffer_meters, "cell_ids": sorted(ids),
+                     "notice": "Unique OSM features within the selected area or buffer. Proximity does not establish damage or disruption."}}
+
+
+@app.post("/api/analysis/scenarios", status_code=201)
+async def analytical_scenario(payload: AnalyticalScenarioCreate):
+    from .analysis import scenario_cells, validate_method
+    try:
+        method = validate_method({"rainfall_weight": payload.rainfall_weight, "terrain_weight": 1 - payload.rainfall_weight,
+                                  "moderate_threshold": payload.moderate_threshold, "high_threshold": payload.high_threshold})
+        baseline = await analytical_screening(store, grid_meters=payload.grid_meters)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    cells = scenario_cells(baseline["cells"], payload.rainfall_adjustment, method)
+    def distribution(key):
+        return {level: sum(c[key] == level for c in cells) for level in ("low", "moderate", "high", "unavailable")}
+    exposure = None
+    if current_real_osm(store) and hasattr(store, "analytical_exposure"):
+        exposure = {}
+        for label, key in (("baseline", "screening_classification"), ("scenario", "scenario_classification")):
+            selected = [c["geometry"] for c in cells if c[key] == "high"]
+            exposure[label] = (None if not any(c[key] != "unavailable" for c in cells) else
+                               store.analytical_exposure(selected, 0, limit=1)["category_summary"] if selected else [])
+    osm_source = (store.source("osm") or {}) if exposure is not None else {}
+    osm_snapshot = {k: (v.isoformat() if hasattr(v, "isoformat") else v)
+                    for k in ("dataset_name", "last_successful_retrieval", "classification", "metadata")
+                    if (v := osm_source.get(k)) is not None}
+    results = {"cells": cells, "summary": distribution("scenario_classification"),
+               "baseline_summary": distribution("screening_classification"), "baseline_snapshot": {
+                   k: v for k, v in baseline.items() if k != "cells"}, "scenario_method": method, "exposure_high_cells": exposure,
+               "osm_snapshot": osm_snapshot if exposure is not None else None,
+               "rainfall_adjustment_percent": payload.rainfall_adjustment, "classification": "SIMULATED SCENARIO",
+               "method": "Hypothetical multiplier applied to retrospective model rainfall; terrain fixed. Exposure counts unique features intersecting high screening cells."}
+    return {"data": store.add_scenario(payload.name, payload.rainfall_adjustment, results)}
+
+
+@app.get("/api/analysis/scenarios/{scenario_id}/replay")
+def replay_analytical_scenario(scenario_id: int):
+    from .analysis import scenario_cells
+    saved = store.scenario(scenario_id)
+    if not saved:
+        raise HTTPException(404, "Scenario not found")
+    results = saved["results"]
+    if "scenario_method" not in results:
+        raise HTTPException(409, "This legacy scenario has no analytical snapshot")
+    cells = scenario_cells(results["cells"], saved["rainfall_adjustment"], results["scenario_method"])
+    return {"data": {"scenario_id": scenario_id, "cells": cells,
+                     "matches_saved_scores": all(a["scenario_score"] == b["scenario_score"] for a, b in zip(cells, results["cells"])),
+                     "notice": "Scores replayed from saved inputs. Exposure is not recomputed against current inventory."}}
+
+
 @app.get("/api/exposure/summary")
 async def exposure(cell_id: str = "HC-002", buffer_meters: int = Query(2000, ge=100, le=10_000), category: str | None = None) -> dict:
     if current_osm(store) is False:
@@ -167,12 +267,43 @@ async def disaster_chain() -> dict:
     terrain = current_terrain(store)
     area = shape(store.study_areas()[0]["boundary"]).centroid
     weather = await get_open_meteo_weather(area.y, area.x)
-    return {"data": {**chain_data(), "available_indicators": {
+    chain = chain_data()
+    chain["classification"] = "evidence and hypothetical relationships"
+    chain["notice"] = "No observed landslide, blockage, inundation or service disruption is established."
+    return {"data": {**chain, "available_indicators": {
         "terrain_mean_slope_degrees": (terrain or {}).get("metadata", {}).get("slope_mean_degrees"),
         "rainfall_72h_mm": weather.get("rainfall_72h_mm"),
         "rainfall_classification": weather.get("classification", "no data"),
         "notice": "Area-level indicators provide context only. No landslide, blockage or flood is confirmed.",
+        "weather_retrieved_at": weather.get("retrieved_at"),
+        "terrain_retrieved_at": (terrain or {}).get("retrieved_at"),
+        "downstream_direction": "Unavailable without a hydrological routing model",
     }}}
+
+
+@app.get("/api/analysis/chain")
+async def analytical_chain(cell_id: str):
+    screening = await analytical_screening(store)
+    cell = next((c for c in screening["cells"] if c["id"] == cell_id), None)
+    if not cell:
+        raise HTTPException(404, "Unknown screening cell")
+    waterways = None
+    exposure = None
+    if current_osm(store) is True and hasattr(store, "analytical_exposure"):
+        result = store.analytical_exposure([cell["geometry"]], 2000, "river", limit=1)
+        waterways = result["category_summary"]
+        exposure = store.analytical_exposure([cell["geometry"]], 0, limit=1)["category_summary"]
+    stages = [
+        {"stage": "Rainfall conditions", "status": "model context", "evidence": screening.get("weather")},
+        {"stage": "Terrain susceptibility indicators", "status": "derived", "evidence": cell.get("terrain_statistics")},
+        {"stage": "Potential slope instability", "status": "hypothesis", "evidence": {"screening_score": cell["screening_score"]}},
+        {"stage": "Spatial relationship to waterways", "status": "proximity only", "evidence": waterways, "buffer_m": 2000},
+        {"stage": "River obstruction", "status": "hypothesis", "evidence": None},
+        {"stage": "Downstream consequences", "status": "unavailable", "evidence": None},
+        {"stage": "Infrastructure and settlement effects", "status": "exposure only, effects unverified", "evidence": exposure},
+    ]
+    return {"data": {"cell_id": cell_id, "stages": stages,
+                     "limitations": "No channel blockage, downstream routing, inundation or service disruption has been verified."}}
 
 
 @app.get("/api/incidents")

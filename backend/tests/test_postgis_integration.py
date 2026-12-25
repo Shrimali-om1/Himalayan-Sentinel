@@ -129,3 +129,54 @@ def test_osm_snapshot_preserves_previous_records_without_exposing_them(postgis_s
     assert len(store.assets_within(77.174, 32.256, 100)) == 1
     with store.connection() as conn:
         assert conn.execute("SELECT count(*) AS n FROM infrastructure_assets WHERE source_id='osm'").fetchone()["n"] == 2
+
+
+def test_analytical_union_buffers_and_clipped_road_length(postgis_store):
+    store, _ = postgis_store
+    def asset(identifier, category, geometry):
+        return {"id": identifier, "source_id": identifier, "category": category, "name": identifier,
+                "geometry": geometry, "source": "Synthetic test fixture", "classification": "real provider data",
+                "retrieved_at": "2026-01-01T00:00:00Z", "attributes": {}}
+    store.record_osm_ingestion([
+        asset("way/900010", "road", {"type": "LineString", "coordinates": [[77.17,32.25],[77.19,32.25]]}),
+        asset("node/900011", "healthcare", {"type": "Point", "coordinates": [77.18,32.25]}),
+        asset("node/900012", "school", {"type": "Point", "coordinates": [77.18,32.255]}),
+    ], "synthetic test fixture")
+    a = {"type":"Polygon", "coordinates":[[[77.175,32.248],[77.181,32.248],[77.181,32.252],[77.175,32.252],[77.175,32.248]]]}
+    b = {"type":"Polygon", "coordinates":[[[77.179,32.248],[77.185,32.248],[77.185,32.252],[77.179,32.252],[77.179,32.248]]]}
+    intersection = store.analytical_exposure([a,b], 0)
+    assert intersection["total"] == 2
+    road = next(r for r in intersection["category_summary"] if r["category"] == "road")
+    assert road["count"] == 1 and 900 < road["road_length_m"] < 1000
+    nearby = store.analytical_exposure([a,b], 500, limit=1)
+    assert nearby["total"] == 3 and len(nearby["assets"]) == 1
+    assert store.analytical_exposure([a,b], 500, "school")["total"] == 1
+
+
+def test_analytical_scenario_snapshot_replays_after_reopen(postgis_store, monkeypatch):
+    from app.analysis import explain
+    store, schema = postgis_store
+    cell = {"id": "test-grid", "geometry": {"type": "Polygon", "coordinates": [
+        [[77.17,32.24],[77.19,32.24],[77.19,32.26],[77.17,32.26],[77.17,32.24]]]}, **explain(75, 30, 1)}
+    store.record_osm_ingestion([{"id": "node/900099", "source_id": "node/900099", "category": "school",
+        "name": "Synthetic school", "geometry": {"type": "Point", "coordinates": [77.18,32.25]},
+        "source": "Synthetic test fixture", "classification": "real provider data",
+        "retrieved_at": "2026-01-01T00:00:00Z", "attributes": {}}], "synthetic test fixture")
+    async def baseline(*args, **kwargs):
+        return {"cells": [cell], "boundary_fingerprint": "synthetic", "grid_meters": 5000}
+    monkeypatch.setattr(main, "store", store)
+    monkeypatch.setattr(main, "analytical_screening", baseline)
+    monkeypatch.setattr(main, "current_real_osm", lambda _: True)
+    with TestClient(main.app) as client:
+        response = client.post("/api/analysis/scenarios", json={"name": "Synthetic replay test", "rainfall_adjustment": 200})
+        assert response.status_code == 201
+        saved = response.json()["data"]
+        assert saved["classification"] == "SIMULATED SCENARIO"
+        assert saved["results"]["exposure_high_cells"]["baseline"] == []
+        assert saved["results"]["exposure_high_cells"]["scenario"][0]["count"] == 1
+    reopened = PostgresStore(store.dsn, options=f"-c search_path={schema},public")
+    monkeypatch.setattr(main, "store", reopened)
+    with TestClient(main.app) as client:
+        replay = client.get(f"/api/analysis/scenarios/{saved['id']}/replay").json()["data"]
+        assert replay["matches_saved_scores"]
+        assert replay["cells"][0]["baseline_score"] == 50

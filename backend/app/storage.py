@@ -210,6 +210,40 @@ class DemoStore:
 
 
 class PostgresStore(DemoStore):
+    def analytical_exposure(self, geometries: list[dict], buffer_meters: int, category: str | None = None,
+                            offset: int = 0, limit: int = 50) -> dict:
+        """Union selected cells before joining so each OSM feature is counted once."""
+        with self.connection() as conn:
+            query = """
+                WITH region AS (
+                  SELECT ST_UnaryUnion(ST_Collect(ST_SetSRID(ST_GeomFromGeoJSON(value),4326))) AS geom
+                  FROM jsonb_array_elements_text(%s::jsonb)
+                ), matches AS (
+                  SELECT a.id,a.asset_category AS category,a.name,a.source_identifier AS source_id,
+                    a.source_label,a.classification,a.retrieved_at,a.attributes,
+                    ST_AsGeoJSON(a.asset_geometry) AS geometry,
+                    ST_Distance(a.asset_geometry::geography,r.geom::geography) AS distance_meters,
+                    ST_Intersects(a.asset_geometry,r.geom) AS intersects,
+                    CASE WHEN a.asset_category='road' THEN
+                      ST_Length(ST_CollectionExtract(ST_Intersection(a.asset_geometry,r.geom),2)::geography)
+                      ELSE 0 END AS intersecting_road_m
+                  FROM infrastructure_assets a CROSS JOIN region r
+                    WHERE a.is_current AND a.source_id='osm' AND a.classification='real provider data' AND
+                    ST_DWithin(a.asset_geometry::geography,r.geom::geography,%s)
+                    AND (%s::text IS NULL OR a.asset_category=%s)
+                )
+            """
+            args = (json.dumps([json.dumps(g) for g in geometries]), buffer_meters, category, category)
+            totals = conn.execute(query + """SELECT category,count(*) AS count,
+                count(*) FILTER (WHERE intersects) AS intersecting,
+                coalesce(sum(intersecting_road_m),0) AS road_length_m FROM matches GROUP BY category""", args).fetchall()
+            rows = conn.execute(query + "SELECT * FROM matches ORDER BY distance_meters,id LIMIT %s OFFSET %s",
+                                (*args, limit, offset)).fetchall()
+        return {"category_summary": totals, "total": sum(r["count"] for r in totals),
+                "assets": [{**self._asset_row(r), "distance_meters": round(r["distance_meters"]),
+                            "intersects": r["intersects"]} for r in rows],
+                "offset": offset, "limit": limit, "classification": "derived from provider data"}
+
     """PostgreSQL/PostGIS adapter used when DATABASE_URL selects PostgreSQL."""
     backend = "postgresql+postgis"
 

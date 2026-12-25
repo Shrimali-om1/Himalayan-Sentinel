@@ -6,6 +6,8 @@ Himalayan Sentinel is an experimental compound-hazard intelligence and geospatia
 
 ## What works now
 
+Phase 4 adds a boundary-clipped DEM screening grid, explainable heuristic scores, union-based PostGIS exposure, evidence-labelled pathways and saved hypothetical scenarios. See the [analytical methodology](docs/ANALYTICAL_METHODOLOGY.md) for formulas, assumptions, limitations and reproduction.
+
 - Eight-page responsive frontend with MapLibre layers, source register, interactive chain nodes, scenario calculation, report generator, and incident form.
 - FastAPI endpoints with Pydantic validation, CORS, OpenAPI documentation, error handling, and a dependency-free SQLite deterministic demo fallback.
 - A live, cached Open-Meteo forecast connector at `/api/weather/live`, used on the Situation Room and hazard pages. If unavailable, the UI falls back to a separately labelled demo fixture.

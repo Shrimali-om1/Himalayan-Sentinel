@@ -29,6 +29,7 @@ import { DataSources } from "@/components/pages/DataSources";
 const apiMock = vi.mocked(api);
 const area = { id: "pilot", name: "Kullu–Manali pilot", description: "Illustrative boundary", crs: "EPSG:4326", classification: "illustrative", boundary: { type: "Polygon", coordinates: [] } };
 const cell = { id: "HC-001", name: "North slope", geometry: { type: "Point", coordinates: [77.19, 32.24] }, rainfall_component: 40, terrain_component: 60, screening_score: 51, screening_classification: "moderate", classification: "illustrative", method: "Experimental heuristic" };
+const analyticalCell = { ...cell, explanation: { inputs: {past_72h_mm: 60, mean_slope_degrees: 36, slope_coverage_fraction: 1}, method: {rainfall_weight: 0.45, terrain_weight: 0.55}, contributions: {rainfall: 18, terrain: 33}, completeness: "complete", provenance: {}, limitations: ["Uncalibrated"] } };
 const exposure = (assets: Record<string, unknown>[]) => ({ hazard_cell: { id: "HC-001", name: "North slope", screening_score: 51 }, buffer_meters: 2000, assets, category_counts: {}, method: "Projected proximity screening", notice: "Proximity is not damage.", classification: "illustrative derived analysis" });
 const scenario = { id: 4, name: "Rainfall sensitivity test", rainfall_adjustment: 50, classification: "SIMULATED SCENARIO", created_at: "2026-11-02T10:00:00Z", results: { cells: [{ id: "HC-001", baseline_score: 51, scenario_score: 62, scenario_classification: "simulated" }], summary: { high: 0, moderate: 1, low: 0 }, method: "Rainfall sensitivity assumption only." } };
 
@@ -67,26 +68,31 @@ describe("frontend interactions", () => {
 
   it("shows the screening formula and lets users filter hazard cells", async () => {
     apiMock.mockImplementation(async (path) => {
-      if (path === "/hazard/screening") return { data: { cells: [cell, { ...cell, id: "HC-002", name: "High slope", screening_classification: "high" }] } } as never;
+      if (path === "/analysis/screening") return { data: { grid_meters: 5000, status: "available", cells: [analyticalCell, { ...analyticalCell, id: "HC-002", name: "High slope", screening_classification: "high" }] } } as never;
       if (path === "/terrain/status") return { data: { status: "not_configured", notice: "No DEM loaded." } } as never;
       if (path === "/weather/summary") return { data: { provider: "demo", classification: "illustrative", rainfall_24h_mm: null, rainfall_72h_mm: null, forecast_24h_mm: null, latest_precipitation_mm: null, hourly: [], notice: "Demo only." } } as never;
       if (path === "/weather/live") throw new Error("offline");
       return { data: [area] } as never;
     });
     render(<HazardAnalysis />);
-    expect(screen.getByText(/0\.45 × rainfall component/)).toBeTruthy();
-    expect(await screen.findByText("HC-001 · North slope")).toBeTruthy();
+    expect(await screen.findByText(/0\.45 × rainfall component/)).toBeTruthy();
+    expect(await screen.findByText("HC-001 · moderate")).toBeTruthy();
     fireEvent.change(screen.getByLabelText("Classification filter"), { target: { value: "high" } });
-    expect(screen.getByText("HC-002 · High slope")).toBeTruthy();
-    expect(screen.queryByText("HC-001 · North slope")).toBeNull();
+    expect(screen.getByText("HC-002 · high")).toBeTruthy();
+    expect(screen.queryByText("HC-001 · moderate")).toBeNull();
   });
 
   it("shows evidence details when a disaster-chain stage is selected", async () => {
-    apiMock.mockResolvedValue({ data: { classification: "illustrative", notice: "Conceptual only.", nodes: [{ id: "rain", label: "Heavy rainfall", type: "environment", evidence: "Forecast or reanalysis; demo values are illustrative", indicators: "24h/72h totals and timestamp", status: "provider data or demo" }], edges: [] } } as never);
+    apiMock.mockImplementation(async path => {
+      if (path === "/analysis/screening") return {data: {cells: [analyticalCell]}} as never;
+      if (typeof path === "string" && path.startsWith("/analysis/chain")) return {data: {stages: [{stage:"Rainfall conditions", status:"model context", evidence:{}}]}} as never;
+      return { data: { classification: "illustrative", notice: "Conceptual only.", nodes: [{ id: "rain", label: "Heavy rainfall", type: "environment", evidence: "Forecast or reanalysis; demo values are illustrative", indicators: "24h/72h totals and timestamp", status: "provider data or demo" }], edges: [] } } as never;
+    });
     render(<DisasterChain />);
     const node = await screen.findByRole("button", { name: /Heavy rainfall/ });
     fireEvent.click(node);
     expect(screen.getByText(/Indicators to examine: 24h\/72h totals and timestamp/)).toBeTruthy();
+    expect(await screen.findByText(/1. Rainfall conditions/)).toBeTruthy();
   });
 
   it("filters impact assets by category and keeps proximity distinct from damage", async () => {
@@ -94,14 +100,15 @@ describe("frontend interactions", () => {
     const clinic = { id: "node/2", name: "Manali clinic", category: "healthcare", source: "demo", distance_meters: 800, geometry: { type: "Point", coordinates: [77.2, 32.24] } };
     apiMock.mockImplementation(async (path) => {
       if (typeof path !== "string") return { data: exposure([clinic]) } as never;
-      if (path.startsWith("/exposure/summary")) return { data: exposure(path.includes("category=healthcare") ? [clinic] : [road, clinic]) } as never;
-      if (path === "/hazard/cells") return { data: [cell] } as never;
+      if (path.startsWith("/analysis/exposure")) return { data: {assets: path.includes("category=healthcare") ? [clinic] : [road, clinic], category_summary: [], total: 2, notice: "Proximity is not damage."} } as never;
+      if (path === "/analysis/screening") return { data: {cells: [analyticalCell]} } as never;
       return { data: [area] } as never;
     });
     render(<ImpactAnalysis />);
     expect(await screen.findByText("Main road")).toBeTruthy();
-    expect(screen.getByText(/Proximity does not mean that an asset is damaged/)).toBeTruthy();
-    fireEvent.change(screen.getByLabelText("Infrastructure category"), { target: { value: "healthcare" } });
+    expect(screen.getByText(/Proximity is not damage/)).toBeTruthy();
+    fireEvent.change(screen.getByLabelText("Category"), { target: { value: "healthcare" } });
+    fireEvent.click(screen.getByRole("button", {name:"Recalculate"}));
     expect(await screen.findByText("Manali clinic")).toBeTruthy();
     await waitFor(() => expect(screen.queryByText("Main road")).toBeNull());
     expect(apiMock.mock.calls.some(([path]) => path.includes("category=healthcare"))).toBe(true);
@@ -111,7 +118,7 @@ describe("frontend interactions", () => {
     let listCalls = 0;
     apiMock.mockImplementation(async (path, options) => {
       if (typeof path !== "string") return { data: [] } as never;
-      if (path === "/scenarios" && options?.method === "POST") return { data: scenario } as never;
+      if (path === "/analysis/scenarios" && options?.method === "POST") return { data: scenario } as never;
       if (path === "/scenarios") return { data: listCalls++ === 0 ? [] : [scenario] } as never;
       throw new Error(`Unexpected request ${path}`);
     });
@@ -122,8 +129,21 @@ describe("frontend interactions", () => {
     fireEvent.click(screen.getByRole("button", { name: "Run and save scenario" }));
     expect(await screen.findByRole("heading", { name: "Rainfall sensitivity test" })).toBeTruthy();
     expect(screen.getAllByText("SIMULATED SCENARIO").length).toBeGreaterThan(0);
-    const post = apiMock.mock.calls.find(([path, options]) => path === "/scenarios" && options?.method === "POST");
-    expect(JSON.parse(String(post?.[1]?.body))).toEqual({ name: "Rainfall sensitivity test", rainfall_adjustment: 50 });
+    const post = apiMock.mock.calls.find(([path, options]) => path === "/analysis/scenarios" && options?.method === "POST");
+    expect(JSON.parse(String(post?.[1]?.body))).toMatchObject({ name: "Rainfall sensitivity test", rainfall_adjustment: 50, rainfall_weight: 0.45 });
+  });
+
+  it("replays a saved scenario and reports the result", async () => {
+    apiMock.mockImplementation(async path => {
+      if (path === "/scenarios") return {data: [scenario]} as never;
+      if (path === "/analysis/scenarios/4/replay") return {data: {matches_saved_scores: true, notice: "Saved inputs used."}} as never;
+      return {data: []} as never;
+    });
+    render(<ScenarioStudio />);
+    fireEvent.click(await screen.findByRole("button", {name: "View"}));
+    fireEvent.click(screen.getByRole("button", {name: "Verify saved score replay"}));
+    expect(await screen.findByRole("status")).toHaveProperty("textContent", "Saved scores reproduced. Saved inputs used.");
+    expect(apiMock).toHaveBeenCalledWith("/analysis/scenarios/4/replay");
   });
 
   it("submits incident reports with an unverified status and renders source provenance", async () => {

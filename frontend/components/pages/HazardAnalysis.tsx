@@ -1,74 +1,57 @@
 "use client";
-
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import { PageHeader } from "@/components/shared/PageHeader";
 import { SentinelMap } from "@/components/maps/SentinelMap";
-import { RainfallChart } from "@/components/charts/RainfallChart";
-import { StatusBadge } from "@/components/shared/StatusBadge";
 import { api } from "@/lib/api";
-import type { HazardCell, Weather } from "@/types";
+import type { AnalyticalCell, TerrainLayers } from "@/types";
 
-type Terrain = { status: string; classification: string; summary?: Record<string, unknown>; notice?: string; preview_corners?: number[][]; previews?: { elevation?: string; slope?: string }; source?: string; [key: string]: unknown };
-type Live = { status: string; provider: string; classification: string; current?: { time?: string; precipitation?: number | null }; hourly: { time: string; precipitation_mm: number | null }[]; rainfall_24h_mm: number | null; rainfall_72h_mm: number | null; forecast_24h_mm: number | null; timezone?: string; units?: string; retrieved_at?: string; notice: string };
+type Analysis = { cells: AnalyticalCell[]; grid_meters: number; status: string; notice: string };
 type Area = { name: string; boundary: { type: string; coordinates: unknown } };
 const NO_ASSETS: never[] = [];
+const fmt = (v: number | null | undefined, unit = "") => v == null ? "Unavailable" : `${v.toFixed(1)}${unit}`;
 
 export function HazardAnalysis() {
-  const [cells, setCells] = useState<HazardCell[]>([]);
-  const [weather, setWeather] = useState<Weather | null>(null);
-  const [terrain, setTerrain] = useState<Terrain | null>(null);
+  const [analysis, setAnalysis] = useState<Analysis | null>(null);
   const [area, setArea] = useState<Area | null>(null);
+  const [terrain, setTerrain] = useState<TerrainLayers | null>(null);
+  const [selected, setSelected] = useState("");
   const [filter, setFilter] = useState("all");
   const [error, setError] = useState("");
-  const [loading, setLoading] = useState(true);
-
   useEffect(() => {
     let active = true;
-    Promise.all([
-      api<{ data: { cells: HazardCell[] } }>("/hazard/screening"),
-      api<{ data: Terrain }>("/terrain/status"),
-      api<{ data: Weather }>("/weather/summary"),
-      api<{ data: Live }>("/weather/live").catch(() => null),
-      api<{ data: Area[] }>("/study-areas"),
-    ]).then(([screening, t, demo, live, areas]) => {
-      if (!active) return;
-      setLoading(false);
-      setCells(screening.data.cells);
-      setTerrain(t.data);
-      setArea(areas.data[0] ?? null);
-      if (live?.data.status === "connected") {
-        const w = live.data;
-        setWeather({
-          status: w.status, classification: w.classification, provider: w.provider,
-          timestamp: w.current?.time ?? w.retrieved_at ?? "timestamp unavailable",
-          rainfall_24h_mm: w.rainfall_24h_mm, rainfall_72h_mm: w.rainfall_72h_mm,
-          forecast_24h_mm: w.forecast_24h_mm, latest_precipitation_mm: w.current?.precipitation ?? null,
-          timezone: w.timezone, units: w.units,
-          hourly: w.hourly.map(h => ({ time: h.time.slice(11, 16), precipitation: h.precipitation_mm })),
-          notice: w.notice,
-        });
-      } else {
-        setWeather({ ...demo.data, notice: `${demo.data.notice} The live provider query is unavailable; these are separate demonstration values.` });
-      }
-    }).catch(e => { if (active) { setError(e instanceof Error ? e.message : "Unable to load screening data"); setLoading(false); } });
+    Promise.all([api<{data: Analysis}>("/analysis/screening"), api<{data: Area[]}>("/study-areas"), api<{data: TerrainLayers}>("/terrain/status")])
+      .then(([a, b, t]) => { if (active) { setAnalysis(a.data); setArea(b.data[0]); setTerrain(t.data); setSelected(a.data.cells[0]?.id ?? ""); } })
+      .catch(e => { if (active) setError(e.message); });
     return () => { active = false; };
   }, []);
-
-  const visible = useMemo(() => cells.filter(cell => filter === "all" || cell.screening_classification === filter), [cells, filter]);
-  const fmt = (value: unknown) => typeof value === "number" ? value.toFixed(2) : "Unavailable";
-  const summary = terrain?.summary ?? (terrain?.status === "available" ? terrain : null);
+  const visible = analysis?.cells.filter(c => filter === "all" || c.screening_classification === filter) ?? [];
+  const cell = visible.find(c => c.id === selected) ?? visible[0];
+  const e = cell?.explanation;
   return <>
-    <PageHeader eyebrow="Experimental screening" title="Hazard Analysis" description="Inspect rainfall context, terrain availability, component values, and assumptions behind screening outputs." />
-    {error && <div className="error">{error}</div>}
-    <div className="card"><h2>Methodology and guardrails</h2><p className="method">Score = 0.45 × rainfall component + 0.55 × terrain component. With processed terrain, the shared 72h model rainfall is scaled to 150 mm and the mean slope within 250 m to 60°, each capped at 100. Missing inputs produce no score. Without processed terrain, separately labelled demo fixtures are shown. Weights, locations and thresholds are uncalibrated. This score is not a landslide probability or warning.</p></div>
-    {weather && <div className="grid two section-space">
-      <section className="card"><h2>Rainfall product</h2><p className="small">{weather.provider} · {weather.classification} · {weather.timestamp} · {weather.units ?? "mm"} · {weather.timezone ?? "UTC"}</p><RainfallChart weather={weather}/><p className="method">Previous 24h: {weather.rainfall_24h_mm ?? "Unavailable"} mm · previous 72h: {weather.rainfall_72h_mm ?? "Unavailable"} mm · next 24h: {weather.forecast_24h_mm ?? "Unavailable"} mm</p><p className="small muted">{weather.notice}</p></section>
-      <section className="card"><h2>Terrain source</h2><StatusBadge value={terrain?.status}/>{summary ? <><div className="source-row"><span>Elevation mean / range</span><strong>{fmt(summary.elevation_mean)} / {fmt(summary.elevation_min)}–{fmt(summary.elevation_max)} {String(summary.elevation_units)}</strong></div><div className="source-row"><span>Mean slope</span><strong>{fmt(summary.slope_mean_degrees)}°</strong></div><div className="source-row"><span>Valid coverage</span><strong>{fmt(summary.valid_coverage_percent)}%</strong></div></> : <p>{terrain?.notice ?? "No DEM is loaded. No measured terrain results are available."}</p>}</section>
-    </div>}
-    <section className="card section-space">
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "end", gap: 12, flexWrap: "wrap" }}><div><h2>Screening cells</h2><p className="small">{area?.name} · {cells.length} illustrative cells</p></div><div className="field"><label htmlFor="classification-filter">Classification filter</label><select id="classification-filter" value={filter} onChange={e => setFilter(e.target.value)}><option value="all">All</option><option value="high">High</option><option value="moderate">Moderate</option><option value="low">Low</option></select></div></div>
-      {loading && <p className="muted section-space" role="status">Loading screening cells, terrain status, and weather context…</p>}
-      <div className="grid two section-space"><div><SentinelMap hazards={visible} assets={NO_ASSETS} boundary={area?.boundary} terrain={terrain}/></div><div>{!loading && visible.length ? visible.map(cell => <article className="card section-space" key={cell.id}><div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}><h3>{cell.id} · {cell.name}</h3><StatusBadge value={cell.screening_classification}/></div><div className="metric-value">{cell.screening_score ?? "Unavailable"}<small className="muted">{cell.screening_score == null ? "" : "/100 heuristic"}</small></div><div className="source-row"><span>Rainfall component</span><strong>{cell.rainfall_component == null ? "Unavailable" : `${cell.rainfall_component.toFixed(1)}/100`}</strong></div><div className="source-row"><span>Terrain component</span><strong>{cell.terrain_component == null ? "Unavailable" : `${cell.terrain_component.toFixed(1)}/100`}</strong></div><p className="small">{String(cell.data_completeness)}</p><p className="method">{cell.method}</p></article>) : !loading && <p className="muted">No cells match this filter.</p>}</div></div>
-    </section>
+    <PageHeader status="research prototype" notice="Experimental analysis. Review source provenance and limitations before interpreting results." eyebrow="Experimental screening" title="Hazard Analysis" description="Inspect model rainfall, local terrain and the calculation behind each screening cell."/>
+    {error && <p className="error">{error}</p>}
+    {!analysis && !error && <p>Loading screening cells…</p>}
+    {analysis && <>
+      <section className="card"><h2>Methodology and guardrails</h2><p className="method">Score = 0.45 × rainfall component + 0.55 × terrain component. Components scale previous 72h model rainfall to 150 mm and mean slope to 60°, capped at 100. Thresholds are uncalibrated. This is not a landslide probability or warning.</p>
+      <p>Grid size {analysis.grid_meters.toLocaleString()} m · {analysis.status}. Rainfall is shared at the study centroid. At least 80% slope pixel coverage is required.</p></section>
+      <section className="card section-space"><h2>Screening cells</h2>
+      <label>Classification filter <select value={filter} onChange={e => setFilter(e.target.value)}>{["all","high","moderate","low","unavailable"].map(v => <option key={v}>{v}</option>)}</select></label>
+      <p className="small">Legend · low &lt;40 · moderate 40–64 · high ≥65 · unavailable has insufficient inputs. Map colour follows score from green to red, with grey for unavailable cells.</p>
+      <div className="grid two"><SentinelMap hazards={visible} assets={NO_ASSETS} boundary={area?.boundary} terrain={terrain} onSelect={item => { if (item.id) setSelected(item.id); }}/>
+      <div><label>Selected cell <select value={cell?.id ?? ""} onChange={e => setSelected(e.target.value)}>{visible.map(c => <option key={c.id} value={c.id}>{c.id}</option>)}</select></label>
+      {!cell && <p>No cells match this filter.</p>}
+      {cell && e && <article className="card section-space"><h3>{cell.id} · {cell.screening_classification}</h3>
+        <div className="metric-value">{cell.screening_score ?? "Unavailable"}</div>
+        <p>Previous 72h model rainfall · {fmt(e.inputs.past_72h_mm, " mm")}</p>
+        <p>Next 24h forecast · {fmt(e.provenance.forecast_next_24h_mm, " mm")} · context only</p>
+        <p>Mean slope · {fmt(e.inputs.mean_slope_degrees, "°")}</p>
+        <p>Valid slope coverage · {e.inputs.slope_coverage_fraction == null ? "Unavailable" : fmt(e.inputs.slope_coverage_fraction * 100, "%")} · {cell.terrain_statistics?.valid_pixels ?? 0} pixels</p>
+        <p>Rainfall component {fmt(cell.rainfall_component)} × {e.method.rainfall_weight} = {fmt(e.contributions.rainfall)}</p>
+        <p>Terrain component {fmt(cell.terrain_component)} × {e.method.terrain_weight} = {fmt(e.contributions.terrain)}</p>
+        <p>Components range from 0 to 100. Rainfall is scaled to 150 mm and slope to 60°, with values capped at 100.</p>
+        <p>{e.completeness} · Weather retrieved {e.provenance.weather_retrieved_at ?? "unavailable"} · DEM {e.provenance.terrain ?? "unavailable"}</p>
+        <p className="method">{e.limitations.join(" ")}</p>
+      </article>}</div></div></section>
+    </>}
   </>;
 }

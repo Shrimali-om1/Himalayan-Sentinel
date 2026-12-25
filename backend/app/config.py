@@ -34,6 +34,7 @@ class Settings(BaseModel):
     ]
     demo_mode: bool = os.getenv("DEMO_MODE", "true").lower() == "true"
     request_timeout_seconds: float = 10.0
+    analysis_grid_meters: int = int(os.getenv("ANALYSIS_GRID_METERS", "5000"))
 
 
 settings = Settings()

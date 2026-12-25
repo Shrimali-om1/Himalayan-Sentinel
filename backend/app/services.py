@@ -49,6 +49,11 @@ def current_osm(storage):
     return bool(areas and fingerprint == boundary_fingerprint(areas[0]["boundary"]))
 
 
+def current_real_osm(storage):
+    source = storage.source("osm") or {}
+    return source.get("classification") == "real provider data" and current_osm(storage) is True
+
+
 async def screening_cells(storage=None) -> list[dict]:
     """Use derived slope and a shared forecast only when both inputs are available."""
     cells = hazard_cells()
@@ -80,6 +85,54 @@ async def screening_cells(storage=None) -> list[dict]:
                        "data_completeness": "Shared forecast at study centroid and mean slope within 250 m; screening points are illustrative.",
                        "method": "Experimental heuristic: 72h forecast scaled to 150 mm and slope scaled to 60 degrees, each capped at 100. Weighted 45% rainfall and 55% slope. Thresholds are uncalibrated."})
     return result
+
+
+async def analytical_screening(storage, method=None, grid_meters=None):
+    """Current boundary grid, with shared retrospective model context."""
+    from .analysis import GRID_METERS, explain, grid_cells, raster_grid, validate_method
+    from .geodata import boundary_fingerprint
+    from shapely.geometry import shape
+    m = validate_method(method)
+    size = grid_meters or settings.analysis_grid_meters
+    areas = storage.study_areas()
+    if not areas:
+        return {"cells": [], "status": "unavailable"}
+    boundary = areas[0]["boundary"]
+    terrain = current_terrain(storage)
+    centroid = shape(boundary).centroid
+    weather = await get_open_meteo_weather(centroid.y, centroid.x)
+    fresh = False
+    model_fresh = False
+    try:
+        retrieved = datetime.fromisoformat(weather["retrieved_at"].replace("Z", "+00:00"))
+        fresh = timedelta(0) <= datetime.now(timezone.utc) - retrieved <= timedelta(hours=6)
+        model_time = datetime.fromisoformat(weather["current"]["time"].replace("Z", "+00:00"))
+        if model_time.tzinfo is None:
+            model_time = model_time.replace(tzinfo=timezone.utc)
+        model_fresh = timedelta(0) <= datetime.now(timezone.utc) - model_time <= timedelta(hours=6)
+    except (KeyError, ValueError, TypeError):
+        pass
+    rain = weather.get("rainfall_72h_mm") if weather.get("status") == "connected" and fresh and model_fresh else None
+    cells = await asyncio.to_thread(raster_grid, boundary, terrain["metadata"], size) if terrain else grid_cells(boundary, size)
+    results = []
+    for cell in cells:
+        stat = cell.get("terrain_statistics", {})
+        explanation = explain(rain, stat.get("slope_mean_degrees"), stat.get("coverage_fraction"), m)
+        explanation["explanation"]["provenance"] = {
+            "weather": weather.get("classification"), "weather_retrieved_at": weather.get("retrieved_at"), "weather_fresh": fresh,
+            "model_time": (weather.get("current") or {}).get("time"), "model_time_fresh": model_fresh,
+            "terrain": (terrain or {}).get("source"), "terrain_retrieved_at": (terrain or {}).get("retrieved_at"),
+            "weather_location": {"latitude": centroid.y, "longitude": centroid.x},
+            "past_24h_mm": weather.get("rainfall_24h_mm"),
+            "forecast_next_24h_mm": weather.get("forecast_24h_mm")}
+        results.append({**cell, **explanation, "classification": "derived screening with illustrative thresholds",
+                        "method": "Experimental, uncalibrated 72h model rainfall and mean slope heuristic.",
+                        "data_completeness": explanation["explanation"]["completeness"]})
+    return {"cells": results, "status": "available" if terrain and rain is not None else "incomplete",
+            "boundary_fingerprint": boundary_fingerprint(boundary), "grid_meters": size, "method": m,
+            "weather": {k: weather.get(k) for k in ("status", "classification", "retrieved_at", "rainfall_24h_mm", "rainfall_72h_mm", "forecast_24h_mm")},
+            "terrain": {"source": (terrain or {}).get("source"), "retrieved_at": (terrain or {}).get("retrieved_at")},
+            "notice": "Experimental uncalibrated screening; not a landslide probability or warning."}
 
 _weather_cache: dict[tuple[float, float], tuple[datetime, dict]] = {}
 _weather_lock = asyncio.Lock()
@@ -133,14 +186,19 @@ async def get_open_meteo_weather(latitude: float = 32.2396, longitude: float = 7
             raise ValueError("Open-Meteo response has mismatched or empty hourly values.")
         rows = [{"time": time, "precipitation_mm": amount} for time, amount in zip(times, values)]
         current_payload = payload.get("current") if isinstance(payload.get("current"), dict) else {}
-        current_time = datetime.fromisoformat(current_payload.get("time", datetime.now(timezone.utc).isoformat()).replace("Z", "+00:00"))
+        current_time = datetime.fromisoformat(current_payload["time"].replace("Z", "+00:00"))
+        if current_time.tzinfo is None:
+            current_time = current_time.replace(tzinfo=timezone.utc)
         # Provider timestamps are requested in UTC; precipitation values are preceding-hour sums.
-        parsed = [(datetime.fromisoformat(str(row["time"]).replace("Z", "+00:00")), row["precipitation_mm"]) for row in rows]
+        parsed = []
+        for row in rows:
+            instant = datetime.fromisoformat(str(row["time"]).replace("Z", "+00:00"))
+            parsed.append((instant.replace(tzinfo=timezone.utc) if instant.tzinfo is None else instant, row["precipitation_mm"]))
 
         def total(start: datetime, end: datetime, expected_hours: int) -> tuple[float | None, bool]:
             entries = [(instant, value) for instant, value in parsed if start < instant <= end]
-            present = [float(value) for _, value in entries if value is not None]
-            complete = len(entries) >= expected_hours and len(present) == len(entries)
+            present = [float(value) for _, value in entries if isinstance(value, (int, float)) and math.isfinite(value) and value >= 0]
+            complete = len(entries) == expected_hours and len({instant for instant, _ in entries}) == expected_hours and len(present) == len(entries)
             return (round(sum(present), 2) if complete else None), complete
 
         rainfall_24h, complete_24h = total(current_time - timedelta(hours=24), current_time, 24)
