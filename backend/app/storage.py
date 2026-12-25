@@ -1,9 +1,4 @@
-"""Dependency-free SQLite store for the demo runtime.
-
-PostgreSQL/PostGIS migration is maintained separately. Keeping the demo store free
-of optional geospatial wheels makes the academic walkthrough runnable on a clean
-machine while never implying that SQLite has PostGIS spatial capabilities.
-"""
+"""SQLite demo storage and PostgreSQL/PostGIS application storage."""
 from __future__ import annotations
 
 import json
@@ -77,6 +72,8 @@ class DemoStore:
                   UNIQUE(latitude,longitude,recorded_at,time_basis,source_id)
                 );
             """)
+            if "is_current" not in {row["name"] for row in conn.execute("PRAGMA table_info(infrastructure_assets)")}:
+                conn.execute("ALTER TABLE infrastructure_assets ADD COLUMN is_current INTEGER NOT NULL DEFAULT 1")
             if settings.demo_mode:
                 item = study_area()
                 conn.execute(
@@ -136,17 +133,19 @@ class DemoStore:
 
     def assets(self) -> list[dict[str, Any]]:
         with self.connection() as conn:
-            rows = conn.execute("SELECT * FROM infrastructure_assets ORDER BY category, name").fetchall()
+            ingested = conn.execute("SELECT 1 FROM data_sources WHERE id='osm'").fetchone()
+            rows = conn.execute("SELECT * FROM infrastructure_assets WHERE is_current=1 AND (?=0 OR source LIKE 'OpenStreetMap / %') ORDER BY category, name", (int(bool(ingested)),)).fetchall()
         if not rows:
+            if ingested or not settings.demo_mode:
+                return []
             from .demo_data import infrastructure_assets
             return infrastructure_assets()
         return [{**dict(row), "geometry": json.loads(row["geometry"]), "attributes": json.loads(row["attributes"])} for row in rows]
 
     def replace_assets(self, items: list[dict[str, Any]]) -> None:
         with self.connection() as conn:
-            conn.execute("DELETE FROM infrastructure_assets WHERE source = 'OpenStreetMap / Overpass'")
             conn.executemany(
-                "INSERT OR REPLACE INTO infrastructure_assets (id,category,name,geometry,source,source_id,retrieved_at,classification,attributes) VALUES (?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO infrastructure_assets (id,category,name,geometry,source,source_id,retrieved_at,classification,attributes) VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET category=excluded.category,name=excluded.name,geometry=excluded.geometry,source=excluded.source,source_id=excluded.source_id,retrieved_at=excluded.retrieved_at,classification=excluded.classification,attributes=excluded.attributes,is_current=1",
                 [(item["id"], item["category"], item.get("name"), json.dumps(item["geometry"]), item["source"], item["source_id"], item["retrieved_at"], item["classification"], json.dumps(item.get("attributes", {}))) for item in items],
             )
 
@@ -166,10 +165,12 @@ class DemoStore:
             row = conn.execute("SELECT * FROM data_sources WHERE id=?", (source_id,)).fetchone()
         return {**dict(row), "metadata": json.loads(row["metadata"])} if row else None
 
-    def record_osm_ingestion(self, items: list[dict[str, Any]], source_url: str) -> None:
+    def record_osm_ingestion(self, items: list[dict[str, Any]], source_url: str, provenance: dict | None = None) -> None:
         now = datetime.now(timezone.utc).isoformat()
+        with self.connection() as conn:
+            conn.execute("UPDATE infrastructure_assets SET is_current=0 WHERE source LIKE 'OpenStreetMap / %' AND classification='real provider data'")
         self.replace_assets(items)
-        metadata = {"count": len(items), "attribution": "© OpenStreetMap contributors", "source_url": source_url}
+        metadata = {"count": len(items), "attribution": "© OpenStreetMap contributors", "source_url": source_url, "provenance": provenance or {}}
         with self.connection() as conn:
             conn.execute("INSERT INTO data_sources(id,provider,dataset_name,source_url,category,classification,status,last_retrieval,metadata) VALUES('osm','OpenStreetMap / Overpass','Pilot infrastructure',?,'infrastructure','real provider data','connected',?,?) ON CONFLICT(id) DO UPDATE SET source_url=excluded.source_url,status='connected',classification='real provider data',last_retrieval=excluded.last_retrieval,metadata=excluded.metadata", (source_url, now, json.dumps(metadata)))
             conn.execute("INSERT INTO ingestion_runs(source_id,started_at,completed_at,status,record_count,coverage) VALUES('osm',?,?, 'succeeded',?,?)", (now, now, len(items), json.dumps({"source_url": source_url})))
@@ -212,7 +213,7 @@ class PostgresStore(DemoStore):
     """PostgreSQL/PostGIS adapter used when DATABASE_URL selects PostgreSQL."""
     backend = "postgresql+postgis"
 
-    def __init__(self) -> None:
+    def __init__(self, database_url: str | None = None, options: str | None = None) -> None:
         try:
             import psycopg
             from psycopg.rows import dict_row
@@ -220,28 +221,47 @@ class PostgresStore(DemoStore):
             raise RuntimeError("PostgreSQL DATABASE_URL requires psycopg[binary]. Install backend requirements with the postgres extra.") from exc
         self._psycopg = psycopg
         self._dict_row = dict_row
-        self.dsn = settings.database_url.replace("postgresql+psycopg://", "postgresql://", 1)
+        self.dsn = (database_url or settings.database_url).replace("postgresql+psycopg://", "postgresql://", 1)
+        self.options = options
 
     def connection(self):
-        return self._psycopg.connect(self.dsn, row_factory=self._dict_row)
+        kwargs = {"connect_timeout": 5, "row_factory": self._dict_row}
+        if self.options:
+            kwargs["options"] = self.options
+        return self._psycopg.connect(self.dsn, **kwargs)
 
     def initialize(self) -> None:
-        migration = ROOT / "backend" / "migrations" / "001_postgis_schema.sql"
         with self.connection() as conn:
-            statements = [statement.strip() for statement in migration.read_text(encoding="utf-8").split(";") if statement.strip()]
-            for statement in statements:
-                conn.execute(statement)
+            conn.execute("SELECT pg_advisory_xact_lock(721904183)")
+            conn.execute("CREATE TABLE IF NOT EXISTS sentinel_schema_migrations (name TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT now())")
+            # Apply pending migrations atomically. The lock serializes concurrent startups.
+            for migration in sorted((ROOT / "backend" / "migrations").glob("*.sql")):
+                if not conn.execute("SELECT 1 FROM sentinel_schema_migrations WHERE name=%s", (migration.name,)).fetchone():
+                    conn.execute(migration.read_text(encoding="utf-8"), prepare=False)
+                    conn.execute("INSERT INTO sentinel_schema_migrations(name) VALUES(%s)", (migration.name,))
             if settings.demo_mode:
+                from .demo_data import infrastructure_assets
                 item = study_area()
                 conn.execute("INSERT INTO study_areas(id,name,description,boundary,crs,classification) VALUES(%s,%s,%s,ST_SetSRID(ST_GeomFromGeoJSON(%s),4326),%s,%s) ON CONFLICT(id) DO NOTHING", (item["id"], item["name"], item["description"], json.dumps(item["boundary"]), item["crs"], item["classification"]))
+                for asset in infrastructure_assets():
+                    conn.execute("INSERT INTO infrastructure_assets(id,asset_category,name,asset_geometry,source_identifier,retrieved_at,attributes,classification,source_label) VALUES(%s,%s,%s,ST_SetSRID(ST_GeomFromGeoJSON(%s),4326),%s,%s,'{}'::jsonb,%s,%s) ON CONFLICT DO NOTHING", (asset["id"],asset["category"],asset["name"],json.dumps(asset["geometry"]),asset["source_id"],asset["retrieved_at"],asset["classification"],asset["source"]))
 
     def health(self) -> dict[str, str]:
         try:
             with self.connection() as conn:
+                identity = conn.execute("SELECT current_user AS username, current_database() AS database").fetchone()
+                extension = conn.execute("SELECT extversion FROM pg_extension WHERE extname='postgis'").fetchone()
+                if not extension:
+                    return {"status": "unavailable", "driver": "postgresql", "postgis": "unavailable", **identity}
                 postgis = conn.execute("SELECT PostGIS_Version() AS version").fetchone()
-            return {"status": "connected", "driver": "postgresql", "postgis": postgis["version"] if postgis else "unavailable"}
-        except Exception:
+            return {"status": "connected", "driver": "postgresql", "postgis": postgis["version"], **identity}
+        except self._psycopg.Error:
             return {"status": "unavailable", "driver": "postgresql", "postgis": "unavailable"}
+
+    def source(self, source_id: str) -> dict[str, Any] | None:
+        with self.connection() as conn:
+            row = conn.execute("SELECT * FROM data_sources WHERE id=%s", (source_id,)).fetchone()
+        return row
 
     def study_areas(self) -> list[dict[str, Any]]:
         with self.connection() as conn:
@@ -255,7 +275,7 @@ class PostgresStore(DemoStore):
 
     def configure_study_area(self, item: dict[str, Any]) -> dict[str, Any]:
         with self.connection() as conn:
-            conn.execute("INSERT INTO study_areas(id,name,description,boundary,crs,classification) VALUES('kullu-manali-config',?,?,ST_SetSRID(ST_GeomFromGeoJSON(%s),4326),'EPSG:4326','user-provided') ON CONFLICT(id) DO UPDATE SET name=excluded.name,description=excluded.description,boundary=excluded.boundary,classification='user-provided'", (item["name"],item["description"],json.dumps(item["boundary"])))
+            conn.execute("INSERT INTO study_areas(id,name,description,boundary,crs,classification) VALUES('kullu-manali-config',%s,%s,ST_SetSRID(ST_GeomFromGeoJSON(%s),4326),'EPSG:4326','user-provided') ON CONFLICT(id) DO UPDATE SET name=excluded.name,description=excluded.description,boundary=excluded.boundary,classification='user-provided'", (item["name"],item["description"],json.dumps(item["boundary"])))
         return self.study_area("kullu-manali-config")
 
     def incidents(self) -> list[dict[str, Any]]:
@@ -293,52 +313,74 @@ class PostgresStore(DemoStore):
 
     def assets(self) -> list[dict[str, Any]]:
         with self.connection() as conn:
-            rows = conn.execute("SELECT id,asset_category AS category,name,ST_AsGeoJSON(asset_geometry) AS geometry,source_identifier AS source_id,source_id AS data_source,retrieved_at,attributes FROM infrastructure_assets ORDER BY asset_category,name").fetchall()
+            ingested = conn.execute("SELECT EXISTS(SELECT 1 FROM data_sources WHERE id='osm') AS found").fetchone()["found"]
+            rows = conn.execute("SELECT id,asset_category AS category,name,ST_AsGeoJSON(asset_geometry) AS geometry,source_identifier AS source_id,source_label,classification,retrieved_at,attributes FROM infrastructure_assets WHERE is_current AND (%s = false OR source_id='osm') ORDER BY asset_category,name", (ingested,)).fetchall()
         if not rows:
+            if ingested or not settings.demo_mode:
+                return []
             from .demo_data import infrastructure_assets
             return infrastructure_assets()
-        return [{"id": row["id"], "category": row["category"], "name": row["name"], "geometry": json.loads(row["geometry"]), "source_id": row["source_id"], "source": "OpenStreetMap / Overpass", "retrieved_at": row["retrieved_at"].isoformat() if row["retrieved_at"] else None, "classification": "real provider data", "attributes": row["attributes"]} for row in rows]
+        return [self._asset_row(row) for row in rows]
+
+    @staticmethod
+    def _asset_row(row: dict[str, Any]) -> dict[str, Any]:
+        return {"id": row["id"], "category": row["category"], "name": row["name"], "geometry": json.loads(row["geometry"]), "source_id": row["source_id"], "source": row["source_label"] or "Unspecified source", "retrieved_at": row["retrieved_at"].isoformat() if row["retrieved_at"] else None, "classification": row["classification"], "attributes": row["attributes"]}
 
     def assets_within(self, longitude: float, latitude: float, buffer_meters: int, category: str | None = None) -> list[dict[str, Any]] | None:
-        query = "SELECT id,asset_category AS category,name,ST_AsGeoJSON(asset_geometry) AS geometry,source_identifier AS source_id,retrieved_at,attributes,ST_Distance(asset_geometry::geography,ST_SetSRID(ST_MakePoint(%s,%s),4326)::geography) AS distance_meters FROM infrastructure_assets WHERE ST_DWithin(asset_geometry::geography,ST_SetSRID(ST_MakePoint(%s,%s),4326)::geography,%s)"
-        args: list[Any] = [longitude, latitude, longitude, latitude, buffer_meters]
+        query = "SELECT id,asset_category AS category,name,ST_AsGeoJSON(asset_geometry) AS geometry,source_identifier AS source_id,source_label,classification,retrieved_at,attributes,ST_Distance(asset_geometry::geography,ST_SetSRID(ST_MakePoint(%s,%s),4326)::geography) AS distance_meters,ST_Intersects(asset_geometry,ST_Buffer(ST_SetSRID(ST_MakePoint(%s,%s),4326)::geography,%s)::geometry) AS intersects_buffer FROM infrastructure_assets WHERE is_current AND ST_DWithin(asset_geometry::geography,ST_SetSRID(ST_MakePoint(%s,%s),4326)::geography,%s)"
+        args: list[Any] = [longitude, latitude, longitude, latitude, buffer_meters, longitude, latitude, buffer_meters]
         if category:
             query += " AND asset_category=%s"
             args.append(category)
         query += " ORDER BY distance_meters"
         with self.connection() as conn:
-            has_ingested = conn.execute("SELECT EXISTS(SELECT 1 FROM data_sources WHERE id='osm' AND classification='real provider data') AS found").fetchone()["found"]
-            if not has_ingested:
+            has_ingested = conn.execute("SELECT EXISTS(SELECT 1 FROM data_sources WHERE id='osm') AS found").fetchone()["found"]
+            has_assets = conn.execute("SELECT EXISTS(SELECT 1 FROM infrastructure_assets) AS found").fetchone()["found"]
+            if not has_ingested and not has_assets:
                 return None
+            if has_ingested:
+                query = query.replace(" ORDER BY distance_meters", " AND source_id='osm' ORDER BY distance_meters")
             rows = conn.execute(query, tuple(args)).fetchall()
-        return [{"id":row["id"],"category":row["category"],"name":row["name"],"geometry":json.loads(row["geometry"]),"source_id":row["source_id"],"source":"OpenStreetMap / Overpass","retrieved_at":row["retrieved_at"].isoformat() if row["retrieved_at"] else None,"classification":"real provider data","attributes":row["attributes"],"distance_meters":round(row["distance_meters"])} for row in rows]
+        return [{**self._asset_row(row), "distance_meters": round(row["distance_meters"]), "intersects_buffer": row["intersects_buffer"]} for row in rows]
 
     def replace_assets(self, items: list[dict[str, Any]]) -> None:
         with self.connection() as conn:
-            conn.execute("DELETE FROM infrastructure_assets WHERE source_identifier LIKE 'node/%' OR source_identifier LIKE 'way/%' OR source_identifier LIKE 'relation/%'")
-            for item in items:
-                conn.execute("INSERT INTO infrastructure_assets(id,asset_category,name,asset_geometry,source_identifier,source_id,retrieved_at,attributes) VALUES(%s,%s,%s,ST_SetSRID(ST_GeomFromGeoJSON(%s),4326),%s,%s,%s,%s::jsonb) ON CONFLICT(id) DO UPDATE SET asset_category=excluded.asset_category,name=excluded.name,asset_geometry=excluded.asset_geometry,retrieved_at=excluded.retrieved_at,attributes=excluded.attributes", (item["id"],item["category"],item.get("name"),json.dumps(item["geometry"]),item["source_id"],"osm",item["retrieved_at"],json.dumps(item.get("attributes",{}))))
+            self._upsert_assets(conn, items)
 
-    def record_osm_ingestion(self, items: list[dict[str, Any]], source_url: str) -> None:
+    @staticmethod
+    def _upsert_assets(conn, items: list[dict[str, Any]]) -> None:
+        for item in items:
+            conn.execute("INSERT INTO infrastructure_assets(id,asset_category,name,asset_geometry,source_identifier,source_id,retrieved_at,attributes,classification,source_label) VALUES(%s,%s,%s,ST_SetSRID(ST_GeomFromGeoJSON(%s),4326),%s,%s,%s,%s::jsonb,%s,%s) ON CONFLICT(id) DO UPDATE SET asset_category=excluded.asset_category,name=excluded.name,asset_geometry=excluded.asset_geometry,source_identifier=excluded.source_identifier,source_id=excluded.source_id,retrieved_at=excluded.retrieved_at,attributes=excluded.attributes,classification=excluded.classification,source_label=excluded.source_label,is_current=true", (item["id"],item["category"],item.get("name"),json.dumps(item["geometry"]),item["source_id"],item.get("data_source_id"),item["retrieved_at"],json.dumps(item.get("attributes",{})),item["classification"],item.get("source")))
+
+    def record_osm_ingestion(self, items: list[dict[str, Any]], source_url: str, provenance: dict | None = None) -> None:
         now = datetime.now(timezone.utc)
-        metadata = {"count": len(items), "attribution": "© OpenStreetMap contributors", "source_url": source_url}
+        from collections import Counter
+        from shapely.geometry import shape
+        bounds = [shape(item["geometry"]).bounds for item in items]
+        extent = [min(b[0] for b in bounds), min(b[1] for b in bounds), max(b[2] for b in bounds), max(b[3] for b in bounds)] if bounds else []
+        metadata = {"count": len(items), "categories": dict(Counter(item["category"] for item in items)), "attribution": "© OpenStreetMap contributors", "source_url": source_url, "provenance": provenance or {},
+                    "coverage": "Features clipped to configured study area", "bounds_epsg4326": extent}
+        classification = "real provider data" if all(item["classification"] == "real provider data" for item in items) else "illustrative"
         with self.connection() as conn:
-            conn.execute("INSERT INTO data_sources(id,provider,dataset_name,source_url,data_category,classification,status,last_successful_retrieval,metadata) VALUES('osm','OpenStreetMap / Overpass','Pilot infrastructure',%s,'infrastructure','real provider data','connected',%s,%s::jsonb) ON CONFLICT(id) DO UPDATE SET source_url=excluded.source_url,status='connected',classification='real provider data',last_successful_retrieval=excluded.last_successful_retrieval,metadata=excluded.metadata", (source_url,now,json.dumps(metadata)))
+            conn.execute("UPDATE infrastructure_assets SET is_current=false WHERE source_id='osm' AND is_current")
+            conn.execute("INSERT INTO data_sources(id,provider,dataset_name,source_url,data_category,classification,status,last_successful_retrieval,metadata) VALUES('osm','OpenStreetMap','Pilot infrastructure',%s,'infrastructure',%s,'connected',%s,%s::jsonb) ON CONFLICT(id) DO UPDATE SET provider=excluded.provider,source_url=excluded.source_url,status='connected',classification=excluded.classification,last_successful_retrieval=excluded.last_successful_retrieval,metadata=excluded.metadata", (source_url,classification,now,json.dumps(metadata)))
+            self._upsert_assets(conn, [{**item, "data_source_id": "osm"} for item in items])
             conn.execute("INSERT INTO ingestion_runs(source_id,started_at,completed_at,status,record_count,coverage) VALUES('osm',%s,%s,'succeeded',%s,%s::jsonb)", (now,now,len(items),json.dumps({"source_url":source_url})))
-        self.replace_assets(items)
 
     def save_terrain(self, name: str, path: str, metadata: dict[str, Any]) -> None:
         now = datetime.now(timezone.utc)
         with self.connection() as conn:
-            conn.execute("INSERT INTO data_sources(id,provider,dataset_name,source_url,data_category,classification,status,last_successful_retrieval,metadata) VALUES('dem','Manual GeoTIFF',%s,NULL,'terrain','derived','available',%s,%s::jsonb) ON CONFLICT(id) DO UPDATE SET dataset_name=excluded.dataset_name,status='available',classification='derived',last_successful_retrieval=excluded.last_successful_retrieval,metadata=excluded.metadata", (name,now,json.dumps(metadata)))
+            provenance = metadata.get("provenance", {})
+            source_url = (provenance.get("tiles") or [{}])[0].get("url") or provenance.get("source_url")
+            conn.execute("INSERT INTO data_sources(id,provider,dataset_name,source_url,data_category,classification,status,last_successful_retrieval,metadata) VALUES('dem',%s,%s,%s,'terrain','derived','available',%s,%s::jsonb) ON CONFLICT(id) DO UPDATE SET provider=excluded.provider,dataset_name=excluded.dataset_name,source_url=excluded.source_url,status='available',classification='derived',last_successful_retrieval=excluded.last_successful_retrieval,metadata=excluded.metadata", (provenance.get("provider", "Manual GeoTIFF"),name,source_url,now,json.dumps(metadata)))
             conn.execute("INSERT INTO terrain_datasets(dataset_name,file_location,crs,source_id,processing_metadata,retrieved_at) VALUES(%s,%s,%s,'dem',%s::jsonb,%s) ON CONFLICT(dataset_name) DO UPDATE SET file_location=excluded.file_location,crs=excluded.crs,processing_metadata=excluded.processing_metadata,retrieved_at=excluded.retrieved_at", (name,path,metadata.get("analysis_crs"),json.dumps(metadata),now))
 
     def terrain(self) -> dict[str, Any] | None:
         with self.connection() as conn:
-            row = conn.execute("SELECT dataset_name,file_location,source_id,processing_metadata,retrieved_at FROM terrain_datasets ORDER BY id DESC LIMIT 1").fetchone()
+            row = conn.execute("SELECT dataset_name,file_location,source_id,processing_metadata,retrieved_at FROM terrain_datasets ORDER BY retrieved_at DESC, id DESC LIMIT 1").fetchone()
         if not row: return None
         retrieved = row["retrieved_at"]
-        return {"dataset_name":row["dataset_name"],"file_location":row["file_location"],"source":row["source_id"],"retrieved_at":retrieved.isoformat() if retrieved else None,"metadata":row["processing_metadata"]}
+        return {"dataset_name":row["dataset_name"],"file_location":row["file_location"],"source":(row["processing_metadata"] or {}).get("source", row["source_id"]),"retrieved_at":retrieved.isoformat() if retrieved else None,"metadata":row["processing_metadata"]}
 
     def catalog(self) -> list[dict[str, Any]]:
         from .demo_data import data_sources
@@ -347,7 +389,12 @@ class PostgresStore(DemoStore):
             rows = conn.execute("SELECT id,provider,dataset_name,source_url,data_category,classification,status,last_successful_retrieval,metadata FROM data_sources").fetchall()
         for row in rows:
             metadata=row["metadata"] or {}
-            item = {**base.get(row["id"],{}),"id":row["id"],"provider":row["provider"],"dataset":row["dataset_name"],"source_url":row["source_url"],"category":row["data_category"],"classification":row["classification"],"status":row["status"],"last_retrieval":row["last_successful_retrieval"].isoformat() if row["last_successful_retrieval"] else None,"record_count":metadata.get("count")}
+            item = {"limitation": "Provider coverage and completeness may vary.", **base.get(row["id"],{}),"id":row["id"],"provider":row["provider"],"dataset":row["dataset_name"],"source_url":row["source_url"],"category":row["data_category"],"classification":row["classification"],"status":row["status"],"last_retrieval":row["last_successful_retrieval"].isoformat() if row["last_successful_retrieval"] else None,"record_count":metadata.get("count")}
+            if row["id"] == "osm":
+                item.update({"coverage": metadata.get("coverage", "Configured study area"), "limitation": "OpenStreetMap coverage may be incomplete. © OpenStreetMap contributors, ODbL 1.0.", "categories": metadata.get("categories", {}), "provenance": metadata.get("provenance", {})})
+            if row["id"] == "dem":
+                provenance = metadata.get("provenance") or {}
+                item.update({"source_url": (provenance.get("tiles") or [{}])[0].get("url") or provenance.get("source_url") or row["source_url"], "license_url": provenance.get("license_url"), "provenance": provenance, "coverage": metadata.get("coverage", "Configured study area"), "limitation": "Surface model resolution and vertical accuracy vary; local slopes are approximate."})
             base[row["id"]]=item
         return list(base.values())
 

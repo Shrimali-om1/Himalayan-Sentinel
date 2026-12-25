@@ -8,7 +8,7 @@ import type { HazardCell, PointFeature } from "@/types";
 
 type Exposure = { hazard_cell: {id:string; name:string; screening_score:number}; buffer_meters:number; assets:{id:string;name:string;category:string;distance_meters:number;source:string;classification?:string;geometry:PointFeature["geometry"]}[]; category_counts:Record<string,number>; method:string; notice:string; classification:string };
 type Area = { name:string; boundary:{type:string;coordinates:unknown} };
-const categories = ["all", "road", "bridge", "healthcare", "school", "building", "settlement"];
+const categories = ["all", "road", "bridge", "river", "healthcare", "school", "building", "settlement"];
 
 export function ImpactAnalysis() {
   const [result,setResult]=useState<Exposure|null>(null); const [cells,setCells]=useState<HazardCell[]>([]); const [area,setArea]=useState<Area|null>(null);

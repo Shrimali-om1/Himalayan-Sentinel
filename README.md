@@ -9,8 +9,8 @@ Himalayan Sentinel is an experimental compound-hazard intelligence and geospatia
 - Eight-page responsive frontend with MapLibre layers, source register, interactive chain nodes, scenario calculation, report generator, and incident form.
 - FastAPI endpoints with Pydantic validation, CORS, OpenAPI documentation, error handling, and a dependency-free SQLite deterministic demo fallback.
 - A live, cached Open-Meteo forecast connector at `/api/weather/live`, used on the Situation Room and hazard pages. If unavailable, the UI falls back to a separately labelled demo fixture.
-- A bounded local DEM workflow at `backend/scripts/process_dem.py` that checks study-area overlap, reprojects to UTM 43N, masks outside the pilot polygon, calculates slope degrees, saves a slope GeoTIFF, and persists processing metadata.
-- A bounded Overpass workflow at `backend/scripts/ingest_osm.py` that retrieves and upserts roads, bridges, healthcare, schools, and buildings with OSM identifiers, tags, retrieval time, and attribution.
+- A Copernicus GLO-30 download and DEM processing workflow that clips elevation, derives slope in UTM 43N, and serves map previews and provenance.
+- A Geofabrik PBF importer and optional bounded Overpass workflow for roads, bridges, waterways, healthcare, schools, buildings and settlements.
 - An optional PostgreSQL/PostGIS adapter selected by backend-only `DATABASE_URL`; SQLite remains the default demo database.
 - Demonstration hazard cells, assets, rainfall, and chain relationships with provenance labels.
 - Postgres/PostGIS-oriented schema migration for moving from the demo fallback to production-style spatial storage.
@@ -40,18 +40,16 @@ The local demo database is created and seeded automatically on API startup. To s
 
 ## Ingestion workflows
 
-```powershell
-cd backend
-python scripts/process_dem.py D:\path\to\licensed-dem.tif --source "Dataset title and provider"
-python scripts/ingest_osm.py
-```
+The [regional geospatial guide](docs/GEOSPATIAL_DATA.md) covers Copernicus GLO-30 downloads, terrain processing, Geofabrik PBF and GeoJSON imports, licensing and verification. The pilot uses an illustrative boundary. Terrain and infrastructure provenance is tracked separately from the screening assumptions.
+
+Use the commands in [Regional geospatial data](docs/GEOSPATIAL_DATA.md) after configuring the database. The pilot validation used genuine Copernicus and Geofabrik data in an isolated PostGIS database. Downloads and derived rasters remain local.
 
 The DEM processing command expects a valid GeoTIFF overlapping the configured pilot. The default boundary is illustrative; supply/review a study boundary before interpreting any raster summary. The Overpass workflow makes one bounded query and caches records locally; avoid frequent repeated runs and follow Overpass usage guidance. OSM feature counts describe retrieved records only.
 If the default Overpass host is unavailable, set backend `OVERPASS_URL` to another global-coverage endpoint listed by the [OpenStreetMap Overpass API wiki](https://wiki.openstreetmap.org/wiki/Overpass_API). The endpoint is configurable; public instances can be overloaded.
 
 ## PostGIS path
 
-The app runs without Docker using SQLite only for its deterministic demo. For PostgreSQL/PostGIS, start the optional `docker-compose.yml` service (or use a native PostGIS server), set backend `DATABASE_URL` to a PostgreSQL URL such as `postgresql+psycopg://user:password@localhost:5432/himalayan_sentinel`, and start FastAPI. The startup adapter applies `backend/migrations/001_postgis_schema.sql`. PostGIS is required for persisted geometries, GIST indexes, and spatial exposure queries. Never place this URL in the frontend environment.
+Native PostgreSQL/PostGIS requires no Docker. Copy `backend/.env.example` to `backend/.env` and set `DATABASE_URL` to your local connection URL for `sentinel_user` and `himalayan_sentinel`. Keep the password in the ignored local file or process environment and URL-encode special characters. Enable PostGIS in the database and grant the role permission to create objects in the application schema. Startup applies pending migrations and seeds illustrative data when `DEMO_MODE=true`. See [database details](docs/DATABASE.md) and [setup](docs/SETUP.md). The SQLite URL remains available for the demo fallback. Never place database credentials in the frontend.
 
 ## Test and verify
 
@@ -67,7 +65,7 @@ npm run test:contracts
 npm run build
 ```
 
-The backend suite does not call external weather or map services. Frontend `npm run test` runs component tests, while `npm run test:contracts` checks source-level UI and API contracts; the production routes, live weather presentation, and map were also checked in the browser. See [docs/SETUP.md](docs/SETUP.md) for environment details, [docs/DATA_SOURCES.md](docs/DATA_SOURCES.md) for provenance, and [docs/DEMONSTRATION_GUIDE.md](docs/DEMONSTRATION_GUIDE.md) for the presentation flow.
+The backend suite does not call external weather or map services. Set `POSTGIS_TEST_DATABASE_URL` to a test database connection for the five real PostGIS integration tests. They create and remove isolated schemas. Without it, those tests are skipped. Frontend `npm run test` runs component tests, while `npm run test:contracts` checks source-level UI and API contracts. See [docs/SETUP.md](docs/SETUP.md) for environment details, [docs/DATA_SOURCES.md](docs/DATA_SOURCES.md) for provenance, and [docs/DEMONSTRATION_GUIDE.md](docs/DEMONSTRATION_GUIDE.md) for the presentation flow.
 
 ## Structure
 

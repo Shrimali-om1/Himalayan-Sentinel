@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def load_local_env() -> None:
     """Small dotenv reader to keep the demo runnable without another dependency."""
+    values: dict[str, str] = {}
     for path in (ROOT / ".env", ROOT / "backend" / ".env"):
         if not path.is_file():
             continue
@@ -18,7 +19,9 @@ def load_local_env() -> None:
             if not line or line.lstrip().startswith("#") or "=" not in line:
                 continue
             key, value = line.split("=", 1)
-            os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
+            values[key.strip()] = value.strip().strip('"').strip("'")
+    for key, value in values.items():
+        os.environ.setdefault(key, value)
 
 
 load_local_env()
@@ -34,4 +37,6 @@ class Settings(BaseModel):
 
 
 settings = Settings()
+if not settings.database_url.startswith(("sqlite:///", "postgresql://", "postgresql+psycopg://")):
+    raise RuntimeError("DATABASE_URL must use sqlite:///, postgresql://, or postgresql+psycopg://.")
 

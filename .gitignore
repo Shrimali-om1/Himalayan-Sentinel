@@ -1,11 +1,14 @@
 node_modules/
 .next/
 .next-build/
+.next-postgis-check/
 __pycache__/
 .pytest_cache/
 *.py[cod]
 .venv/
 backend/.env
+.env
+.env.*.local
 frontend/.env.local
 data/*.db
 data/*.sqlite3

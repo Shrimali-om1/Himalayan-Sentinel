@@ -5,12 +5,13 @@ from datetime import datetime, timezone
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
 from shapely.geometry import shape
 
 from .config import settings
 from .demo_data import DEMO_NOTICE, hazard_cells, weather_summary
 from .schemas import IncidentCreate, ScenarioCreate, StudyAreaConfigure
-from .services import calculate_scenario, chain_data, exposure_summary, get_open_meteo_weather
+from .services import calculate_scenario, chain_data, current_osm, current_terrain, exposure_summary, get_open_meteo_weather, screening_cells
 from .storage import store
 
 
@@ -26,8 +27,21 @@ app.add_middleware(CORSMiddleware, allow_origins=settings.allowed_origins, allow
 
 @app.get("/api/health")
 def health() -> dict:
-    sources = {item["id"]: item for item in store.catalog()}
-    return {"status": "healthy", "service": "himalayan-sentinel-api", "database": store.health(), "demo_mode": settings.demo_mode, "timestamp": datetime.now(timezone.utc).isoformat(), "external_sources": {"open_meteo": sources.get("open-meteo", {}).get("status", "available on demand"), "osm": sources.get("osm", {}).get("status", "not ingested"), "dem": sources.get("dem", {}).get("status", "not configured")}}
+    database = store.health()
+    sources = {}
+    if database["status"] == "connected":
+        try:
+            sources = {item["id"]: item for item in store.catalog()}
+        except Exception:
+            database = {**database, "status": "unavailable"}
+    healthy = database["status"] == "connected"
+    if healthy:
+        if store.terrain() and not current_terrain(store):
+            sources.setdefault("dem", {})["status"] = "stale or missing artifacts"
+        if current_osm(store) is False:
+            sources.setdefault("osm", {})["status"] = "stale boundary"
+    result = {"status": "healthy" if healthy else "unavailable", "service": "himalayan-sentinel-api", "database": database, "demo_mode": settings.demo_mode, "timestamp": datetime.now(timezone.utc).isoformat(), "external_sources": {"open_meteo": sources.get("open-meteo", {}).get("status", "available on demand"), "osm": sources.get("osm", {}).get("status", "not ingested"), "dem": sources.get("dem", {}).get("status", "not configured")}}
+    return result if healthy else JSONResponse(status_code=503, content=result)
 
 
 @app.get("/api/study-areas")
@@ -75,32 +89,48 @@ async def weather_live(latitude: float | None = Query(None, ge=30, le=35), longi
 
 @app.get("/api/terrain/status")
 def terrain_status() -> dict:
-    terrain = store.terrain()
+    terrain = current_terrain(store)
     if terrain:
         return {"data": {"status": "available", "classification": "derived", "dataset": terrain["dataset_name"], "source": terrain["source"], "retrieved_at": terrain["retrieved_at"], **terrain["metadata"]}}
-    return {"data": {"status": "not_configured", "classification": "no terrain dataset", "dataset": None, "notice": "No DEM GeoTIFF has been loaded. Terrain/slope results in the demo screening fixture are illustrative only.", "ingestion": "Run python scripts/process_dem.py path/to/dem.tif from backend/."}}
+    return {"data": {"status": "not_configured", "classification": "no current terrain dataset", "dataset": None, "notice": "No DEM has been processed for the current boundary. Demo screening terrain values are illustrative only.", "ingestion": "Run python scripts/process_dem.py path/to/dem.tif --confirm-metres from backend/."}}
 
 
 @app.get("/api/terrain/analysis")
 def terrain_analysis() -> dict:
-    terrain = store.terrain()
+    terrain = current_terrain(store)
     if not terrain:
         return {"data": {"status": "unavailable", "classification": "no derived terrain data", "features": [], "notice": "DEM processing is intentionally not simulated as observed terrain."}}
-    return {"data": {"status": "available", "classification": "derived terrain summary", "features": [], "summary": terrain["metadata"], "notice": "Summary statistics are from the processed raster footprint; per-cell hazard analysis remains illustrative."}}
+    return {"data": {"status": "available", "classification": "derived terrain summary", "features": [], "summary": terrain["metadata"], "notice": "Terrain statistics are derived from the processed raster footprint."}}
+
+
+@app.get("/api/terrain/preview/{layer}")
+def terrain_preview(layer: str):
+    terrain = current_terrain(store)
+    path = (terrain or {}).get("metadata", {}).get("previews", {}).get(layer) if layer in {"elevation", "slope"} else None
+    if not path:
+        raise HTTPException(status_code=404, detail="Terrain preview unavailable")
+    from pathlib import Path
+    from .config import ROOT
+    resolved = Path(path).resolve()
+    if not resolved.is_relative_to((ROOT / "data" / "processed").resolve()) or not resolved.is_file():
+        raise HTTPException(status_code=404, detail="Terrain preview unavailable")
+    return FileResponse(resolved, media_type="image/png")
 
 
 @app.get("/api/hazard/screening")
-def hazard_screening() -> dict:
-    return {"data": {"cells": hazard_cells(), "methodology": "Experimental, configurable weighted screening heuristic; it is not a landslide probability or official warning.", "formula": "score = 0.45 × rainfall_component + 0.55 × terrain_component", "weights": {"rainfall": 0.45, "terrain": 0.55}, "component_range": [0, 100], "classification_thresholds": {"high": ">=65", "moderate": "40–64", "low": "<40", "classification": "illustrative only"}, "data_completeness": "Illustrative demo inputs only", "notice": DEMO_NOTICE}}
+async def hazard_screening() -> dict:
+    return {"data": {"cells": await screening_cells(store), "methodology": "Experimental weighted screening heuristic; it is not a landslide probability or official warning.", "formula": "score = 0.45 × rainfall_component + 0.55 × terrain_component", "weights": {"rainfall": 0.45, "terrain": 0.55}, "component_range": [0, 100], "classification_thresholds": {"high": ">=65", "moderate": "40–64", "low": "<40", "classification": "illustrative only"}, "notice": "Screening locations and thresholds are illustrative."}}
 
 
 @app.get("/api/hazard/cells")
-def hazard_cells_endpoint() -> dict:
-    return {"data": hazard_cells()}
+async def hazard_cells_endpoint() -> dict:
+    return {"data": await screening_cells(store)}
 
 
 @app.get("/api/exposure/summary")
-def exposure(cell_id: str = "HC-002", buffer_meters: int = Query(2000, ge=100, le=10_000), category: str | None = None) -> dict:
+async def exposure(cell_id: str = "HC-002", buffer_meters: int = Query(2000, ge=100, le=10_000), category: str | None = None) -> dict:
+    if current_osm(store) is False:
+        raise HTTPException(status_code=409, detail="OSM data belongs to a different boundary. Reimport for the current study area.")
     try:
         cell = next((item for item in hazard_cells() if item["id"] == cell_id), None)
         if not cell:
@@ -114,13 +144,17 @@ def exposure(cell_id: str = "HC-002", buffer_meters: int = Query(2000, ge=100, l
             selected_assets = store.assets()
             if category:
                 selected_assets = [item for item in selected_assets if item.get("category") == category]
-        return {"data": exposure_summary(cell_id, buffer_meters, selected_assets)}
+        osm_source = store.source("osm") or {}
+        return {"data": exposure_summary(cell_id, buffer_meters, selected_assets, await screening_cells(store),
+                                         provider_data=osm_source.get("classification") == "real provider data")}
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 @app.get("/api/exposure/assets")
 def assets(category: str | None = None) -> dict:
+    if current_osm(store) is False:
+        return {"data": [], "meta": {"classification": "unavailable", "notice": "Reimport OSM for the current study boundary."}}
     items = store.assets()
     if category:
         items = [item for item in items if item.get("category") == category]
@@ -129,8 +163,16 @@ def assets(category: str | None = None) -> dict:
 
 
 @app.get("/api/disaster-chain")
-def disaster_chain() -> dict:
-    return {"data": chain_data()}
+async def disaster_chain() -> dict:
+    terrain = current_terrain(store)
+    area = shape(store.study_areas()[0]["boundary"]).centroid
+    weather = await get_open_meteo_weather(area.y, area.x)
+    return {"data": {**chain_data(), "available_indicators": {
+        "terrain_mean_slope_degrees": (terrain or {}).get("metadata", {}).get("slope_mean_degrees"),
+        "rainfall_72h_mm": weather.get("rainfall_72h_mm"),
+        "rainfall_classification": weather.get("classification", "no data"),
+        "notice": "Area-level indicators provide context only. No landslide, blockage or flood is confirmed.",
+    }}}
 
 
 @app.get("/api/incidents")
@@ -150,8 +192,9 @@ def list_scenarios() -> dict:
 
 
 @app.post("/api/scenarios", status_code=201)
-def create_scenario(payload: ScenarioCreate) -> dict:
-    return {"data": store.add_scenario(payload.name, payload.rainfall_adjustment, calculate_scenario(payload.rainfall_adjustment))}
+async def create_scenario(payload: ScenarioCreate) -> dict:
+    cells = await screening_cells(store)
+    return {"data": store.add_scenario(payload.name, payload.rainfall_adjustment, calculate_scenario(payload.rainfall_adjustment, cells))}
 
 
 @app.get("/api/scenarios/{scenario_id}")
@@ -167,10 +210,13 @@ async def generate_report() -> dict:
     generated_at = datetime.now(timezone.utc).isoformat()
     area = store.study_areas()[0] if store.study_areas() else {"name": "Study area unavailable", "classification": "unavailable"}
     weather = await get_open_meteo_weather()
-    terrain = store.terrain()
-    summary = exposure_summary(asset_rows=store.assets())
+    terrain = current_terrain(store)
+    selected_cell = next(item for item in hazard_cells() if item["id"] == "HC-002")
+    lon, lat = selected_cell["geometry"]["coordinates"]
+    nearby = store.assets_within(lon, lat, 2000) if hasattr(store, "assets_within") else None
+    summary = exposure_summary(asset_rows=nearby if nearby is not None else store.assets(), cells=await screening_cells(store))
     scenarios = store.scenarios()
-    screening = hazard_screening()["data"]
+    screening = (await hazard_screening())["data"]
     source_lines = [f"- {item['provider']}: {item['status']} ({item['classification']})" for item in store.catalog()]
     weather_section = (
         f"- Provider: {weather['provider']} ({weather['classification']})\n- Retrieved: {weather.get('retrieved_at', 'unavailable')}\n- Previous 24h: {weather.get('rainfall_24h_mm', 'unavailable')} mm\n- Previous 72h: {weather.get('rainfall_72h_mm', 'unavailable')} mm\n- Next 24h: {weather.get('forecast_24h_mm', 'unavailable')} mm"
@@ -199,7 +245,11 @@ async def generate_report() -> dict:
 
 @app.get("/api/data-sources")
 def data_sources() -> dict:
-    return {"data": store.catalog()}
+    sources = store.catalog()
+    for source in sources:
+        if (source["id"] == "osm" and current_osm(store) is False) or (source["id"] == "dem" and store.terrain() and not current_terrain(store)):
+            source.update(status="stale boundary", limitation="Reprocess for the current study boundary.")
+    return {"data": sources}
 
 
 @app.get("/api/data-sources/status")
